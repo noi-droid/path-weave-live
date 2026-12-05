@@ -106,7 +106,9 @@ button:focus-visible,a.btn:focus-visible,textarea:focus-visible,input:focus-visi
     <fieldset><legend>Front / Back</legend>
       <label class="row"><span>指との重なり</span><select id="mode"><option value="wrap">指に巻きつく</option><option value="alt">指を横切るたびに交互</option><option value="back">いつも指の後ろ</option><option value="front">いつも指の手前</option></select></label>
       <label class="row"><span>指の太さ</span><input type="range" id="thkR" min="40" max="220" value="100"><input type="number" id="thk" min="20" max="400" value="100"></label>
-      <p class="note">手の形は、指の関節の点を太い線でつないで作っています。文字が指からはみ出して見えるときや、指の中に食い込んで見えるときは「指の太さ」を合わせてください。</p>
+      <label class="row"><span>写真のときの手の形</span><select id="handSrc"><option value="photo">写真から切り抜く</option><option value="file">マスク画像を使う</option><option value="joints">関節の点から作る</option></select></label>
+      <input type="file" id="maskFile" accept="image/*" hidden>
+      <p class="note" id="handnote">カメラのときは、指の関節の点を太い線でつないで手の形を作ります。文字が指からはみ出して見えるときや、指の中に食い込んで見えるときは「指の太さ」を合わせてください。写真のときは、関節の点を手がかりに写真の色から手の輪郭を切り抜きます。</p>
     </fieldset>
 
     <fieldset><legend>Output</legend>
@@ -228,7 +230,10 @@ function stepRope(hands) {
     const palm = Math.hypot(H[9].x - H[0].x, H[9].y - H[0].y);
     const w = palm * 0.24 * val.thk / 100 * 0.62;
     const nx = -dy / dl, ny = dx / dl;
-    const e1 = { x: c.x + nx * w, y: c.y + ny * w }, e2 = { x: c.x - nx * w, y: c.y - ny * w };
+    // on a photo's cut-out the string sits on the finger's real edges
+    let w1 = w, w2 = w;
+    if (useFine()) { const d1 = edgeDist(c, nx, ny, w * 4), d2 = edgeDist(c, -nx, -ny, w * 4); if (d1 !== null && d2 !== null) { w1 = d1; w2 = d2; } }
+    const e1 = { x: c.x + nx * w1, y: c.y + ny * w1 }, e2 = { x: c.x - nx * w2, y: c.y - ny * w2 };
     const prev = (hk.closed || k > 0) ? centers[(k - 1 + P) % P] : null;
     const next = (hk.closed || k < P - 1) ? centers[(k + 1) % P] : null;
     // the string comes in on the side facing the previous finger and leaves on the other side
@@ -306,10 +311,14 @@ function pointAt(path, s) {
 }
 
 // ---------- hand mask (low-res) ----------
-const MS = 4;                                   // mask is 1/4 of the canvas
-const mk = document.createElement('canvas'), mctx = mk.getContext('2d', { willReadFrequently: true });
+const MS = 4;                                   // the joint mask is 1/4 of the canvas
+let ms = MS;                                    // the scale of the mask in use (1 for a photo's cut-out)
+let mk = document.createElement('canvas'), mctx = mk.getContext('2d', { willReadFrequently: true });
+const jointMk = mk, jointCtx = mctx;
 let mData = null;
 function drawMask(hands) {
+  if (useFine()) { mk = fine.cv; ms = 1; mData = fine.data; return; }
+  mk = jointMk; mctx = jointCtx; ms = MS;
   mk.width = Math.ceil(cv.width / MS); mk.height = Math.ceil(cv.height / MS);
   mctx.clearRect(0, 0, mk.width, mk.height);
   mctx.fillStyle = mctx.strokeStyle = '#fff'; mctx.lineCap = mctx.lineJoin = 'round';
@@ -322,7 +331,206 @@ function drawMask(hands) {
   }
   mData = mctx.getImageData(0, 0, mk.width, mk.height).data;
 }
-const inHand = (x, y) => { const mx = x / MS | 0, my = y / MS | 0; if (mx < 0 || my < 0 || mx >= mk.width || my >= mk.height) return false; return mData[(my * mk.width + mx) * 4 + 3] > 127; };
+const inHand = (x, y) => { const mx = x / ms | 0, my = y / ms | 0; if (mx < 0 || my < 0 || mx >= mk.width || my >= mk.height) return false; return mData[(my * mk.width + mx) * 4 + 3] > 127; };
+
+// ---------- a photo's hand cut-out (stills only) ----------
+// The joints say roughly where the hand is; the photo's colours decide where its edge really is.
+// Made once per photo (again when the finger thickness, the mirror or the mask image changes).
+let fine = null, fineBusy = false, fineAsk = null, maskImg = null;
+const useFine = () => !!(still && fine && $('handSrc').value !== 'joints');
+const fineKey = () => [$('handSrc').value, val.thk, $('mirror').checked, cv.width, cv.height, maskImg ? maskImg.src : ''].join('|');
+
+function sourcePixels(img, W, H) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  if ($('mirror').checked) { g.translate(W, 0); g.scale(-1, 1); }
+  g.drawImage(img, 0, 0, W, H);
+  return g.getImageData(0, 0, W, H).data;
+}
+// the hand drawn as joints: palm polygon (scaled about its centre) + every bone as a round-capped line
+function paintHand(g, hands, rk, pk, arm) {
+  g.fillStyle = g.strokeStyle = '#fff'; g.lineCap = g.lineJoin = 'round';
+  for (const h of hands) {
+    const palm = Math.hypot(h[9].x - h[0].x, h[9].y - h[0].y), r = palm * 0.24 * val.thk / 100 / 2;
+    const cx = PALM.reduce((s, k) => s + h[k].x, 0) / PALM.length, cy = PALM.reduce((s, k) => s + h[k].y, 0) / PALM.length;
+    g.beginPath(); PALM.forEach((k, j) => { const x = cx + (h[k].x - cx) * pk, y = cy + (h[k].y - cy) * pk; j ? g.lineTo(x, y) : g.moveTo(x, y); }); g.closePath(); g.fill();
+    g.lineWidth = r * 2 * rk;
+    g.beginPath(); for (const [a, b] of BONES) { g.moveTo(h[a].x, h[a].y); g.lineTo(h[b].x, h[b].y); } g.stroke();
+    if (arm) {
+      // the forearm isn't tracked: leave a wide band from the wrist outwards for the colours to decide
+      const dx = h[0].x - h[9].x, dy = h[0].y - h[9].y, l = Math.hypot(dx, dy) || 1, far = 3 * Math.max(cv.width, cv.height);
+      g.lineWidth = palm * 1.3; g.beginPath(); g.moveTo(h[0].x, h[0].y); g.lineTo(h[0].x + dx / l * far, h[0].y + dy / l * far); g.stroke();
+    }
+  }
+}
+function shapeAlpha(hands, W, H, rk, pk, arm) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d', { willReadFrequently: true }); paintHand(g, hands, rk, pk, arm);
+  const d = g.getImageData(0, 0, W, H).data, a = new Uint8Array(W * H);
+  for (let i = 0; i < a.length; i++) a[i] = d[i * 4 + 3] > 127 ? 1 : 0;
+  return a;
+}
+// box mean of a W×H float image, radius r (summed-area table)
+function boxMean(src, W, H, r) {
+  const S = new Float64Array((W + 1) * (H + 1)), out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) { let row = 0; for (let x = 0; x < W; x++) { row += src[y * W + x]; S[(y + 1) * (W + 1) + x + 1] = S[y * (W + 1) + x + 1] + row; } }
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1);
+      out[y * W + x] = (S[y1 * (W + 1) + x1] - S[y0 * (W + 1) + x1] - S[y1 * (W + 1) + x0] + S[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+    }
+  }
+  return out;
+}
+// guided filter: smooths p but keeps the edges that the guide image I has
+function guided(I, p, W, H, r, eps) {
+  const n = W * H, Ip = new Float32Array(n), II = new Float32Array(n);
+  for (let i = 0; i < n; i++) { Ip[i] = I[i] * p[i]; II[i] = I[i] * I[i]; }
+  const mI = boxMean(I, W, H, r), mp = boxMean(p, W, H, r), mIp = boxMean(Ip, W, H, r), mII = boxMean(II, W, H, r);
+  const a = new Float32Array(n), b = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const v = mII[i] - mI[i] * mI[i]; a[i] = (mIp[i] - mI[i] * mp[i]) / (v + eps); b[i] = mp[i] - a[i] * mI[i]; }
+  const ma = boxMean(a, W, H, r), mb = boxMean(b, W, H, r), q = new Float32Array(n);
+  for (let i = 0; i < n; i++) q[i] = ma[i] * I[i] + mb[i];
+  return q;
+}
+function cutFromPhoto(hands, W, H) {
+  const px = sourcePixels(still, W, H), n = W * H;
+  const core = shapeAlpha(hands, W, H, 0.45, 0.75, false);   // surely hand
+  const near = shapeAlpha(hands, W, H, 2.0, 1.35, true);     // outside this: surely not hand
+  // colour histograms (16 levels per channel) of the sure hand and the sure background near it
+  let x0 = W, y0 = H, x1 = 0, y1 = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (near[y * W + x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const pad = Math.round(Math.max(W, H) * 0.05);
+  x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(W - 1, x1 + pad); y1 = Math.min(H - 1, y1 + pad);
+  const bin = i => ((px[i * 4] >> 4) << 8) | ((px[i * 4 + 1] >> 4) << 4) | (px[i * 4 + 2] >> 4);
+  const hf = new Float32Array(4096), hb = new Float32Array(4096); let nf = 0, nb = 0;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const i = y * W + x;
+    if (core[i]) { hf[bin(i)]++; nf++; } else if (!near[i]) { hb[bin(i)]++; nb++; }
+  }
+  if (nb < 50) for (let i = 0; i < n; i++) if (!near[i]) { hb[bin(i)]++; nb++; }   // the hand fills the frame: use whatever background there is
+  const p = new Float32Array(n), I = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    I[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
+    if (core[i]) p[i] = 1;
+    else if (!near[i]) p[i] = 0;
+    else { const b = bin(i), f = (hf[b] + 0.5) / (nf + 1), g = (hb[b] + 0.5) / (nb + 1); p[i] = f / (f + g); }
+  }
+  const palm = Math.max(...hands.map(h => Math.hypot(h[9].x - h[0].x, h[9].y - h[0].y)));
+  const q = guided(I, p, W, H, Math.max(2, Math.round(palm * 0.012)), 1e-3);
+  for (let i = 0; i < n; i++) q[i] = core[i] ? 1 : !near[i] ? 0 : Math.min(1, Math.max(0, q[i]));
+  return tidyMask(q, core, W, H, palm);
+}
+function cutFromFile(W, H) {
+  const px = sourcePixels(maskImg, W, H), q = new Float32Array(W * H);
+  for (let i = 0; i < q.length; i++) q[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255 * px[i * 4 + 3] / 255;
+  return q;
+}
+// keep only the parts joined to the hand, fill small holes, soft edges one pixel wide
+function tidyMask(q, core, W, H, palm) {
+  const n = W * H, keep = new Uint8Array(n), st = new Int32Array(n); let sp = 0;
+  for (let i = 0; i < n; i++) if (core[i] && q[i] > 0.5) { keep[i] = 1; st[sp++] = i; }
+  while (sp) { const i = st[--sp], x = i % W; for (const j of [i - W, i + W, x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1]) if (j >= 0 && j < n && !keep[j] && q[j] > 0.5) { keep[j] = 1; st[sp++] = j; } }
+  // background pockets that don't reach the frame edge and are small are holes in the cut-out
+  const seen = new Uint8Array(n), maxHole = palm * palm * 0.02, comp = [];
+  for (let s = 0; s < n; s++) {
+    if (keep[s] || seen[s]) continue;
+    let edge = false; comp.length = 0; seen[s] = 1; st[0] = s; sp = 1;
+    while (sp) { const i = st[--sp], x = i % W, y = (i / W) | 0; comp.push(i); if (x === 0 || y === 0 || x === W - 1 || y === H - 1) edge = true;
+      for (const j of [y > 0 ? i - W : -1, y < H - 1 ? i + W : -1, x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1]) if (j >= 0 && !keep[j] && !seen[j]) { seen[j] = 1; st[sp++] = j; } }
+    if (!edge && comp.length < maxHole) for (const i of comp) keep[i] = 2;
+  }
+  const a = new Uint8ClampedArray(n);
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) { a[i] = keep[i] === 2 ? 255 : Math.max(128, q[i] * 255); continue; }
+    const x = i % W, nb = (x > 0 && keep[i - 1]) || (x < W - 1 && keep[i + 1]) || (i >= W && keep[i - W]) || (i + W < n && keep[i + W]);
+    a[i] = nb ? Math.min(127, q[i] * 255) : 0;
+  }
+  return a;
+}
+function makeFine(hands) {
+  const W = cv.width, H = cv.height, src = $('handSrc').value;
+  let a;
+  if (src === 'file') { if (!maskImg) return null; const q = cutFromFile(W, H); a = new Uint8ClampedArray(q.length); for (let i = 0; i < q.length; i++) a[i] = q[i] * 255; }
+  else { if (!hands.length) return null; a = cutFromPhoto(hands, W, H); }
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d', { willReadFrequently: true }), img = g.createImageData(W, H);
+  for (let i = 0; i < a.length; i++) { img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = 255; img.data[i * 4 + 3] = a[i]; }
+  g.putImageData(img, 0, 0);
+  return { cv: c, data: img.data, key: fineKey(), W, H };
+}
+// called every frame: (re)makes the cut-out when a photo's hands are known and something it depends on changed
+function updateFine(hands) {
+  if (!still || !stillDone || $('handSrc').value === 'joints') return;
+  const key = fineKey();
+  if (fineBusy || (fine && fine.key === key)) return;
+  if ($('handSrc').value === 'file' && !maskImg) return;
+  // wait until a slider has stopped moving for a moment
+  if (!fineAsk || fineAsk.key !== key) { fineAsk = { key, t: performance.now() }; if (fine) return; }
+  if (fine && performance.now() - fineAsk.t < 400) return;
+  fineBusy = true;
+  $('handnote').textContent = '写真から手の輪郭を切り抜いています…';
+  setTimeout(() => {
+    try { fine = makeFine(hands.map(h => h.map(p => ({ ...p })))); } catch (e) { fine = null; }
+    fineBusy = false; resetRope();
+    $('handnote').textContent = fine ? ($('handSrc').value === 'file'
+      ? 'マスク画像の白いところを手として使っています。'
+      : '写真の色から手の輪郭を切り抜きました。手と背景の色が近いと、輪郭がずれることがあります。そのときは「マスク画像を使う」で、白が手のマスクを読み込んでください。')
+      : '手の輪郭を切り抜けませんでした。関節の点から作った形を使っています。';
+  }, 30);
+}
+$('handSrc').addEventListener('change', () => {
+  if ($('handSrc').value === 'file' && !maskImg) $('maskFile').click();
+  if ($('handSrc').value === 'joints') { fine = null; $('handnote').textContent = '指の関節の点を太い線でつないで手の形を作っています。'; }
+});
+$('maskFile').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  const img = new Image(); img.src = URL.createObjectURL(f);
+  try { await img.decode(); maskImg = img; fine = null; } catch (err) { $('handnote').textContent = 'このマスク画像は読み込めませんでした。'; }
+});
+// how far from c along (nx, ny) the cut-out ends; null if c isn't on the hand
+function edgeDist(c, nx, ny, max) {
+  if (!inHand(c.x, c.y)) return null;
+  for (let d = 0.5; d < max; d += 0.5) if (!inHand(c.x + nx * d, c.y + ny * d)) return d - 0.5;
+  return null;
+}
+
+// the cut-out's outline as SVG path data (marching squares, then simplified)
+function maskPathData() {
+  const W = fine.W, H = fine.H, A = fine.data, on = (x, y) => x >= 0 && y >= 0 && x < W && y < H && A[(y * W + x) * 4 + 3] > 127;
+  // edge midpoints of cell (x,y), in doubled coordinates so every key is an integer
+  const T = (x, y) => [2 * x + 1, 2 * y], R = (x, y) => [2 * x + 2, 2 * y + 1], B = (x, y) => [2 * x + 1, 2 * y + 2], L = (x, y) => [2 * x, 2 * y + 1];
+  const CASES = { 1: [[L, T]], 2: [[T, R]], 3: [[L, R]], 4: [[R, B]], 5: [[L, T], [R, B]], 6: [[T, B]], 7: [[L, B]], 8: [[B, L]], 9: [[T, B]], 10: [[T, R], [B, L]], 11: [[R, B]], 12: [[R, L]], 13: [[T, R]], 14: [[L, T]] };
+  const segs = [], at = new Map(), K = (p) => p[0] * 1e6 + p[1];
+  for (let y = -1; y < H; y++) for (let x = -1; x < W; x++) {
+    const c = (on(x, y) ? 1 : 0) | (on(x + 1, y) ? 2 : 0) | (on(x + 1, y + 1) ? 4 : 0) | (on(x, y + 1) ? 8 : 0);
+    const cs = CASES[c]; if (!cs) continue;
+    for (const [f, g] of cs) { const a = f(x, y), b = g(x, y), id = segs.length; segs.push([a, b]);
+      for (const p of [a, b]) { const k = K(p); const l = at.get(k); l ? l.push(id) : at.set(k, [id]); } }
+  }
+  const used = new Uint8Array(segs.length), loops = [];
+  for (let s = 0; s < segs.length; s++) {
+    if (used[s]) continue;
+    used[s] = 1; const loop = [segs[s][0]]; let cur = segs[s][1];
+    for (let guard = 0; guard < segs.length; guard++) {
+      loop.push(cur);
+      const nx = (at.get(K(cur)) || []).find(i => !used[i]); if (nx === undefined) break;
+      used[nx] = 1; const [a, b] = segs[nx]; cur = K(a) === K(cur) ? b : a;
+    }
+    if (loop.length > 6) loops.push(loop.map(([x, y]) => ({ x: x / 2 + 0.5, y: y / 2 + 0.5 })));
+  }
+  const rdp = (P, eps) => {
+    if (P.length < 3) return P;
+    const a = P[0], b = P[P.length - 1], dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy) || 1;
+    let m = 0, mi = 0;
+    for (let i = 1; i < P.length - 1; i++) { const d = l > 1e-6 ? Math.abs((P[i].x - a.x) * dy - (P[i].y - a.y) * dx) / l : Math.hypot(P[i].x - a.x, P[i].y - a.y); if (d > m) { m = d; mi = i; } }
+    return m > eps ? [...rdp(P.slice(0, mi + 1), eps).slice(0, -1), ...rdp(P.slice(mi), eps)] : [a, b];
+  };
+  const r2 = v => Math.round(v * 100) / 100;
+  return loops.map(P => { const h = P.length >> 1, S = [...rdp(P.slice(0, h + 1), 0.7).slice(0, -1), ...rdp(P.slice(h), 0.7)];
+    return 'M' + S.map(p => r2(p.x) + ' ' + r2(p.y)).join('L') + 'Z'; }).join('');
+}
 
 // which stretches of the string lie over a finger, numbered in order along the string
 function crossings(path) {
@@ -426,7 +634,7 @@ async function startCam() {
 }
 function clearStill() {
   if (!still) return;
-  URL.revokeObjectURL(still.src); still = null; $('stillBtn').textContent = '写真から';
+  URL.revokeObjectURL(still.src); still = null; fine = null; $('stillBtn').textContent = '写真から';
 }
 async function loadStill(file) {
   const hint = $('hint'); hint.classList.remove('err');
@@ -434,7 +642,7 @@ async function loadStill(file) {
   const img = new Image();
   img.src = URL.createObjectURL(file);
   try { await img.decode(); } catch (e) { hint.textContent = 'この画像は読み込めませんでした。'; hint.classList.add('err'); return; }
-  clearStill(); still = img; stillTries = 0; stillDone = false;
+  clearStill(); still = img; stillTries = 0; stillDone = false; fine = null;
   const ks = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
   stillSmall.width = Math.round(img.naturalWidth * ks); stillSmall.height = Math.round(img.naturalHeight * ks);
   stillSmall.getContext('2d').drawImage(img, 0, 0, stillSmall.width, stillSmall.height);
@@ -564,6 +772,7 @@ function frame() {
   flow += val.spd;
   const hands = live ? liveHands() : demoHands(t);
   lastHands = hands;
+  if (live) updateFine(hands);
   drawBackground();
   drawMask(hands);
   if (!live) drawHandsOver();                   // demo hands need a visible body
@@ -614,6 +823,7 @@ let paperReady = false;
 function handUnion(hands) {
   if (!window.paper) return null;
   if (!paperReady) { paper.setup(new paper.Size(1, 1)); paperReady = true; }
+  if (useFine()) { const cp = new paper.CompoundPath({ pathData: maskPathData(), insert: false }); cp.fillRule = 'evenodd'; cp.reorient(false, true); return cp; }
   let u = null;
   const add = it => { if (!u) { u = it; return; } const n = u.unite(it, { insert: false }); u.remove(); it.remove(); u = n; };
   for (const H of handShapes(hands)) {
@@ -633,7 +843,7 @@ function buildSvg() {
   // with a font file the back letters are cut by the hand shape, so nothing hidden is written;
   // as live text they can't be cut, so a vector mask hides them instead (hand = black)
   const cut = otFont ? handUnion(lastHands) : null;
-  const vm = handShapes(lastHands).map(Hs =>
+  const vm = otFont ? '' : useFine() ? `<path d="${maskPathData()}" fill="#000" fill-rule="evenodd"/>` : handShapes(lastHands).map(Hs =>
     `<polygon points="${Hs.palm.map(p => r2(p.x) + ',' + r2(p.y)).join(' ')}" fill="#000"/>` +
     `<path d="${Hs.bones.map(([a, b]) => `M${r2(a.x)} ${r2(a.y)}L${r2(b.x)} ${r2(b.y)}`).join('')}" fill="none" stroke="#000" stroke-width="${r2(Hs.r * 2)}" stroke-linecap="round" stroke-linejoin="round"/>`).join('');
   const o = [`<?xml version="1.0" encoding="UTF-8"?>`,
