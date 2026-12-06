@@ -120,7 +120,7 @@ button:focus-visible,a.btn:focus-visible,textarea:focus-visible,input:focus-visi
   </div>
 </div>
 
-<script src="opentype.min.js"></script>
+<script src="fontkit.min.js"></script>
 <script src="paper-core.min.js"></script>
 <script>
 'use strict';
@@ -155,17 +155,21 @@ $('rehook').addEventListener('click', resetRope);
 let family = '"Helvetica Neue",Helvetica,Arial,"Hiragino Sans",sans-serif';
 // the font file is also read as outlines, so the SVG keeps the letter shapes without the font installed
 let otFont = null, fontName = '';
-function fontNames(f) { const n = f.names.windows || f.names.macintosh || f.names.unicode || {}; const g = k => n[k] && (n[k].en || Object.values(n[k])[0]); return { family: g('fontFamily') || '' }; }
 $('font').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
   try {
     const buf = await f.arrayBuffer();
-    try { otFont = window.opentype ? opentype.parse(buf.slice(0)) : null; } catch (e2) { otFont = null; }
-    fontName = (otFont && fontNames(otFont).family) || f.name.replace(/\.[^.]+$/, '');
+    // fontkit reads ttf / otf / woff / woff2, and gives a variable font's outlines at any weight
+    try { otFont = window.fontkit ? fontkit.create(new Uint8Array(buf.slice(0))) : null; if (otFont && otFont.fonts) otFont = otFont.fonts[0]; } catch (e2) { otFont = null; }
+    fontName = (otFont && otFont.familyName) || f.name.replace(/\.[^.]+$/, '');
     const ff = new FontFace('PWUser', buf, { weight: '1 1000' });
     await ff.load(); document.fonts.add(ff);
     family = '"PWUser",' + family; widthCache.clear();
-    $('fontnote').textContent = f.name + ' を使っています。';
+    const ax = otFont && otFont.variationAxes && otFont.variationAxes.wght;
+    if (ax) { val.wgt = Math.round(ax.default); $('wgt').value = $('wgtR').value = val.wgt; widthCache.clear(); }
+    $('fontnote').textContent = f.name + ' を使っています。' + (otFont ? 'SVGは文字をアウトラインで書き出します。' : 'SVGはアウトラインにできないため、テキストで書き出します。')
+      + (ax ? `可変フォントなので「太さ」がこの書体の太さの軸の値になります（${Math.round(ax.min)}〜${Math.round(ax.max)}、標準は${Math.round(ax.default)}）。` : '')
+      + (ax && otFont.type === 'WOFF2' ? 'ただし woff2 の可変フォントは、SVGのアウトラインが標準の太さになります。太さもSVGに反映したいときは ttf か otf を読み込んでください。' : '');
   } catch (err) { $('fontnote').textContent = 'この書体ファイルは読み込めませんでした。ttf / otf / woff / woff2 を選んでください。'; }
 });
 
@@ -799,15 +803,21 @@ $('save').addEventListener('click', () => {
 // one letter's outline: a variable font at the current weight; every contour closed
 // (CFF outlines come without closePath, which leaves open paths in Illustrator)
 function glyphD(ch, x, y, size, wght) {
-  const opt = { kerning: false }, ax = otFont.tables.fvar && otFont.tables.fvar.axes.find(a => a.tag === 'wght');
-  if (ax) opt.variation = { wght: Math.max(ax.minValue, Math.min(ax.maxValue, wght)) };
-  const f = v => Math.round(v * 100) / 100; let d = '', open = false; const close = () => { if (open) d += 'Z'; open = false; };
-  for (const c of otFont.getPath(ch, x, y, size, opt).commands) {
-    if (c.type === 'M') { close(); d += `M${f(c.x)} ${f(c.y)}`; open = true; }
-    else if (c.type === 'L') d += `L${f(c.x)} ${f(c.y)}`;
-    else if (c.type === 'Q') d += `Q${f(c.x1)} ${f(c.y1)} ${f(c.x)} ${f(c.y)}`;
-    else if (c.type === 'C') d += `C${f(c.x1)} ${f(c.y1)} ${f(c.x2)} ${f(c.y2)} ${f(c.x)} ${f(c.y)}`;
-    else if (c.type === 'Z') close();
+  let fk = otFont; const ax = fk.variationAxes && fk.variationAxes.wght;
+  if (ax && !otFont._noVar) {
+    const w = Math.max(ax.min, Math.min(ax.max, wght)); otFont._v = otFont._v || {};
+    // fontkit can't make a weight from a woff2 file: those come out at the font's standard weight
+    try { fk = otFont._v[w] || (otFont._v[w] = otFont.getVariation({ wght: w })); fk.layout('H'); } catch (e) { otFont._noVar = true; fk = otFont; }
+  }
+  const g = fk.layout(ch).glyphs[0]; if (!g) return '';
+  const s = size / fk.unitsPerEm, f = v => Math.round(v * 100) / 100, X = v => f(x + v * s), Y = v => f(y - v * s);
+  let d = '', open = false; const close = () => { if (open) d += 'Z'; open = false; };
+  for (const c of g.path.commands) { const a = c.args;
+    if (c.command === 'moveTo') { close(); d += `M${X(a[0])} ${Y(a[1])}`; open = true; }
+    else if (c.command === 'lineTo') d += `L${X(a[0])} ${Y(a[1])}`;
+    else if (c.command === 'quadraticCurveTo') d += `Q${X(a[0])} ${Y(a[1])} ${X(a[2])} ${Y(a[3])}`;
+    else if (c.command === 'bezierCurveTo') d += `C${X(a[0])} ${Y(a[1])} ${X(a[2])} ${Y(a[3])} ${X(a[4])} ${Y(a[5])}`;
+    else if (c.command === 'closePath') close();
   }
   close(); return d;
 }
@@ -840,16 +850,15 @@ function handUnion(hands) {
 function buildSvg() {
   const W = cv.width, H = cv.height, r2 = v => Math.round(v * 100) / 100;
   const esc = c => c.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  // with a font file the back letters are cut by the hand shape, so nothing hidden is written;
-  // as live text they can't be cut, so a vector mask hides them instead (hand = black)
-  const cut = otFont ? handUnion(lastHands) : null;
-  const vm = otFont ? '' : useFine() ? `<path d="${maskPathData()}" fill="#000" fill-rule="evenodd"/>` : handShapes(lastHands).map(Hs =>
-    `<polygon points="${Hs.palm.map(p => r2(p.x) + ',' + r2(p.y)).join(' ')}" fill="#000"/>` +
-    `<path d="${Hs.bones.map(([a, b]) => `M${r2(a.x)} ${r2(a.y)}L${r2(b.x)} ${r2(b.y)}`).join('')}" fill="none" stroke="#000" stroke-width="${r2(Hs.r * 2)}" stroke-linecap="round" stroke-linejoin="round"/>`).join('');
+  // the hands as one vector shape. With a font file the back letters are cut by it, so nothing hidden is written;
+  // as live text they can't be cut, so they are clipped to everything outside the hands
+  // (a clipping path: Illustrator keeps it, while it may drop an SVG mask and show the hidden parts)
+  const cut = handUnion(lastHands);
+  const outside = !otFont && cut ? `M0 0H${W}V${H}H0Z${cut.pathData}` : '';
   const o = [`<?xml version="1.0" encoding="UTF-8"?>`,
     `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`,
   ];
-  if (!otFont) o.push(`<defs><mask id="behind" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><rect width="${W}" height="${H}" fill="#fff"/>${vm}</mask></defs>`);
+  if (outside) o.push(`<defs><clipPath id="behind" clipPathUnits="userSpaceOnUse"><path d="${outside}" clip-rule="evenodd"/></clipPath></defs>`);
   if ($('svgPhoto').checked && live && srcReady()) {
     const bg = document.createElement('canvas'); bg.width = W; bg.height = H; const bx = bg.getContext('2d');
     if ($('mirror').checked) { bx.translate(W, 0); bx.scale(-1, 1); }
@@ -878,7 +887,7 @@ function buildSvg() {
     } else (g.back ? g2.back : g2.front).push(`<text transform="${tf}" x="${r2(-val.trk / 2)}" y="${drop}" text-anchor="middle">${esc(g.ch)}</text>`);
   }
   if (cut) cut.remove();
-  o.push(`<g id="back"${otFont ? '' : ' mask="url(#behind)"'} fill="${col.value}" style="${style}">`, ...g2.back, `</g>`,
+  o.push(`<g id="back"${outside ? ' clip-path="url(#behind)"' : ''} fill="${col.value}" style="${style}">`, ...g2.back, `</g>`,
     `<g id="front" fill="${col.value}" style="${style}">`, ...g2.front, `</g>`, `</svg>`);
   return o.join('\n');
 }
